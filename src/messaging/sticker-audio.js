@@ -8,11 +8,23 @@ const PATCHED = Symbol.for("nectarbot.stickerAudioPatch");
 const hashKey = (hash) => Buffer.from(hash).toString("base64");
 
 function attachAudio(stickerHash, encodedAudioMessage) {
-  pendingAudio.set(hashKey(stickerHash), encodedAudioMessage);
+  const key = hashKey(stickerHash);
+  const existing = pendingAudio.get(key);
+  pendingAudio.set(key, {
+    bytes: encodedAudioMessage,
+    count: (existing?.count || 0) + 1,
+  });
 }
 
 function detachAudio(stickerHash) {
-  pendingAudio.delete(hashKey(stickerHash));
+  const key = hashKey(stickerHash);
+  const existing = pendingAudio.get(key);
+  if (!existing) return;
+  if (existing.count <= 1) {
+    pendingAudio.delete(key);
+    return;
+  }
+  existing.count -= 1;
 }
 
 function installStickerAudioPatch() {
@@ -23,8 +35,8 @@ function installStickerAudioPatch() {
   function encodeWithAudio(message, writer) {
     const result = originalEncode.call(this, message, writer);
     if (message?.fileSha256) {
-      const audio = pendingAudio.get(hashKey(message.fileSha256));
-      if (audio) result.uint32(AUDIO_FIELD_TAG).bytes(audio);
+      const entry = pendingAudio.get(hashKey(message.fileSha256));
+      if (entry?.bytes) result.uint32(AUDIO_FIELD_TAG).bytes(entry.bytes);
     }
     return result;
   }

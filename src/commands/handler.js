@@ -1,7 +1,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { PREFIX, MAX_INPUT_BYTES } = require("../config");
-const { getText } = require("../messaging/messages");
+const { getText, resolveChatJid } = require("../messaging/messages");
 const { parseCommand, menuText } = require("./parser");
 const {
   getMediaSource,
@@ -17,7 +17,8 @@ const { sendSoundSticker } = require("../messaging/send-sound-sticker");
 async function handleCommand(sock, raw) {
   const parsed = parseCommand(getText(raw).trim());
   if (!parsed) return;
-  const chatId = raw.key.remoteJid;
+  const chatId = resolveChatJid(raw);
+  if (!chatId) return;
   const reply = (body) =>
     sock.sendMessage(chatId, { text: body }, { quoted: raw });
   if (parsed.command === "menu" || parsed.command === "ajuda")
@@ -33,7 +34,7 @@ async function handleCommand(sock, raw) {
     );
   }
 
-  const source = await getMediaSource({ _raw: raw });
+  const source = await getMediaSource({ _raw: raw, sock });
   if (!source) {
     if (parsed.command === "sa") {
       return reply(
@@ -72,7 +73,10 @@ async function handleCommand(sock, raw) {
     if (parsed.command === "s") {
       const outputPath = path.join(dir, "sticker.webp");
       await convertToSticker(source, inputPath, outputPath, ffmpeg);
-      await sock.sendMessage(chatId, { sticker: fs.readFileSync(outputPath) });
+      await sock.sendMessage(chatId, {
+        sticker: fs.readFileSync(outputPath),
+        isAnimated: source.type === "video",
+      });
     } else if (parsed.command === "sa") {
       const stickerPath = path.join(dir, "sticker.webp");
       const audioPath = path.join(dir, "audio.ogg");

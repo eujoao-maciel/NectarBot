@@ -14,16 +14,14 @@ async function sendSoundSticker(sock, chatId, stickerPath, audioPath, quoted) {
     throw new Error("A conexão do Baileys não expõe o envio de mídia necessário para figurinhas com áudio.");
   }
   const uploadOptions = { upload: sock.waUploadToServer };
-  const [audioContent, stickerContent] = await Promise.all([
-    prepareWAMessageMedia(
-      { audio: fs.readFileSync(audioPath), mimetype: AUDIO_MIMETYPE, ptt: true },
-      uploadOptions,
-    ),
-    prepareWAMessageMedia(
-      { sticker: fs.readFileSync(stickerPath), isAnimated: true },
-      uploadOptions,
-    ),
-  ]);
+  const audioContent = await prepareWAMessageMedia(
+    { audio: fs.readFileSync(audioPath), mimetype: AUDIO_MIMETYPE, ptt: true },
+    uploadOptions,
+  );
+  const stickerContent = await prepareWAMessageMedia(
+    { sticker: fs.readFileSync(stickerPath), isAnimated: true },
+    uploadOptions,
+  );
 
   const uploadedAudio = audioContent.audioMessage;
   const audioMessage = proto.Message.AudioMessage.create({

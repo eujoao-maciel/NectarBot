@@ -2,7 +2,9 @@ const { PREFIX } = require("../config");
 
 function parseCommand(text) {
   if (!text.startsWith(PREFIX)) return null;
-  const [command = "", ...args] = text.slice(PREFIX.length).trim().split(/\s+/);
+  const body = text.slice(PREFIX.length);
+  if (!body || !/^[a-z0-9]/i.test(body)) return null;
+  const [command = "", ...args] = body.trim().split(/\s+/);
   return { command: command.toLowerCase(), args: args.join(" ") };
 }
 

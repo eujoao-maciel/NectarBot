@@ -1,3 +1,4 @@
+const { EventEmitter } = require("node:events");
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { parseCommand, menuText } = require("../commands/parser");
@@ -5,6 +6,7 @@ const {
   getText,
   mediaInfo,
   extractQuotedMessage,
+  resolveChatJid,
 } = require("../messaging/messages");
 const { handleCommand } = require("../commands/handler");
 const { createBot } = require("../bot");
@@ -13,7 +15,7 @@ const {
   gifVideoFilter,
   commonStickerSegment,
 } = require("../media/processor");
-const { proto } = require("@whiskeysockets/baileys");
+const { DisconnectReason, proto } = require("@whiskeysockets/baileys");
 const {
   AUDIO_FIELD_TAG,
   attachAudio,
@@ -204,4 +206,172 @@ test("bot usa a versão mais recente do WhatsApp Web ao conectar", options, asyn
   bot.stop();
 
   assert.deepEqual(receivedConfigs[0].version, [2, 3000, 999999999]);
+});
+
+test("parser ignora reticências e pontos isolados", options, () => {
+  assert.equal(parseCommand("..."), null);
+  assert.equal(parseCommand(".."), null);
+  assert.equal(parseCommand("."), null);
+  assert.equal(parseCommand(". menu"), null);
+});
+
+test("resolveChatJid prefere senderPn quando remoteJid está em @lid", options, () => {
+  assert.equal(
+    resolveChatJid({
+      key: {
+        remoteJid: "1234567890@lid",
+        senderPn: "5511999999999:1@s.whatsapp.net",
+      },
+    }),
+    "5511999999999@s.whatsapp.net",
+  );
+  assert.equal(
+    resolveChatJid({ key: { remoteJid: "120363000000@g.us" } }),
+    "120363000000@g.us",
+  );
+});
+
+test("extractQuotedMessage identifica fromMe com base nos JIDs do bot", options, () => {
+  const raw = {
+    key: { remoteJid: "chat@g.us" },
+    message: {
+      extendedTextMessage: {
+        contextInfo: {
+          stanzaId: "id-2",
+          participant: "5511999999999@s.whatsapp.net",
+          quotedMessage: { imageMessage: {} },
+        },
+      },
+    },
+  };
+  assert.equal(
+    extractQuotedMessage(raw, ["5511999999999:2@s.whatsapp.net"]).key.fromMe,
+    true,
+  );
+});
+
+test("filtros preservam proporção quadrada e segmento não gera seek negativo", options, () => {
+  assert.match(stickerVideoFilter(), /setsar=1/);
+  assert.match(gifVideoFilter(), /setsar=1/);
+  const segment = commonStickerSegment(
+    [
+      { codec_type: "video", start_time: "-0.05", duration: "3" },
+      { codec_type: "audio", start_time: "-0.02", duration: "3" },
+    ],
+    "3",
+  );
+  assert.equal(segment.start, 0);
+});
+
+test("contagem de referência mantém áudio em figurinhas concorrentes iguais", options, () => {
+  installStickerAudioPatch();
+  const stickerHash = Buffer.from("same-sticker-hash");
+  const audioBytes = proto.Message.AudioMessage.encode({
+    mimetype: "audio/ogg; codecs=opus",
+    ptt: true,
+  }).finish();
+  const marker = Buffer.from([0xd2, 0x01]);
+  const sticker = proto.Message.StickerMessage.create({ fileSha256: stickerHash });
+  const stickerPayload = (encodedMessage) => {
+    const length = encodedMessage[2];
+    return encodedMessage.subarray(3, 3 + length);
+  };
+
+  attachAudio(stickerHash, audioBytes);
+  attachAudio(stickerHash, audioBytes);
+  detachAudio(stickerHash);
+
+  const stillAttached = proto.Message.encode({ stickerMessage: sticker }).finish();
+  assert.notEqual(stickerPayload(stillAttached).indexOf(marker), -1);
+
+  detachAudio(stickerHash);
+  const detached = proto.Message.encode({ stickerMessage: sticker }).finish();
+  assert.equal(stickerPayload(detached).indexOf(marker), -1);
+});
+
+test("bot ignora status e canais e reenvia após erro 500 transitório", options, async () => {
+  const ev = new EventEmitter();
+  const sent = [];
+  let sendAttempts = 0;
+  let receivedConfig;
+
+  const bot = createBot({
+    authState: async () => ({
+      state: {
+        creds: {},
+        keys: { get: async () => ({}), set: async () => {} },
+      },
+      saveCreds: () => {},
+    }),
+    fetchVersion: async () => ({ version: [2, 3000, 1], isLatest: true }),
+    retryDelayMs: 0,
+    socketFactory: (config) => {
+      receivedConfig = config;
+      return {
+        ev,
+        groupMetadata: async (jid) => ({ id: jid, participants: [{ id: "u@s.whatsapp.net" }] }),
+        sendMessage: async (jid, content) => {
+          sendAttempts += 1;
+          if (sendAttempts === 1) {
+            const err = new Error("internal-server-error");
+            err.data = 500;
+            throw err;
+          }
+          sent.push({ jid, content });
+          return { key: { remoteJid: jid, id: "sent-1" }, message: { conversation: content.text } };
+        },
+        end: () => {},
+      };
+    },
+  });
+
+  await bot.connect();
+
+  // Verifica cache de grupo
+  const meta1 = await receivedConfig.cachedGroupMetadata("123@g.us");
+  const meta2 = await receivedConfig.cachedGroupMetadata("123@g.us");
+  assert.equal(meta1.id, "123@g.us");
+  assert.equal(meta2.id, "123@g.us");
+
+  // Status e newsletter devem ser ignorados
+  ev.emit("messages.upsert", {
+    type: "notify",
+    messages: [
+      { key: { remoteJid: "status@broadcast", id: "st-1" }, message: { conversation: ".menu" } },
+      { key: { remoteJid: "123@newsletter", id: "nl-1" }, message: { conversation: ".menu" } },
+      { key: { remoteJid: "5511888888888@s.whatsapp.net", id: "dm-1" }, message: { conversation: ".menu" } },
+    ],
+  });
+
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  bot.stop();
+
+  assert.equal(sendAttempts, 2);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].jid, "5511888888888@s.whatsapp.net");
+  assert.match(sent[0].content.text, /\.menu/);
+});
+
+test("bot não reconecta quando a sessão é substituída", options, async () => {
+  const ev = new EventEmitter();
+  let connections = 0;
+
+  const bot = createBot({
+    authState: async () => ({ state: { creds: {} }, saveCreds: () => {} }),
+    fetchVersion: async () => ({ version: [2, 3000, 1], isLatest: true }),
+    socketFactory: () => {
+      connections += 1;
+      return { ev, end: () => {} };
+    },
+  });
+
+  await bot.connect();
+  ev.emit("connection.update", {
+    connection: "close",
+    lastDisconnect: { error: { output: { statusCode: DisconnectReason.connectionReplaced } } },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  bot.stop();
+
+  assert.equal(connections, 1);
 });

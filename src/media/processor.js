@@ -16,27 +16,37 @@ const {
 const execFileAsync = promisify(execFile);
 const STICKER_SIZE = 512;
 const GIF_SIZE = 480;
+const MAX_ANIMATED_STICKER_BYTES = 950 * 1024;
+const SILENT_LOGGER = { trace() {}, debug() {}, info() {}, warn() {}, error() {} };
+let cachedFfmpegEnv = null;
+let cachedFfmpegPath = null;
 
-function stickerVideoFilter(segment) {
+function stickerVideoFilter(segment, fps = SOUND_STICKER_FPS) {
   const trim = segment ? `setpts=PTS-STARTPTS,trim=duration=${segment.duration},` : "";
-  return `${trim}fps=${SOUND_STICKER_FPS},scale=${STICKER_SIZE}:${STICKER_SIZE}:force_original_aspect_ratio=increase,crop=${STICKER_SIZE}:${STICKER_SIZE}`;
+  return `${trim}fps=${fps},scale=${STICKER_SIZE}:${STICKER_SIZE}:force_original_aspect_ratio=increase,crop=${STICKER_SIZE}:${STICKER_SIZE},setsar=1`;
 }
 
 function gifVideoFilter() {
-  return `fps=12,scale=${GIF_SIZE}:${GIF_SIZE}:force_original_aspect_ratio=increase:flags=lanczos,crop=${GIF_SIZE}:${GIF_SIZE}`;
+  return `fps=12,scale=${GIF_SIZE}:${GIF_SIZE}:force_original_aspect_ratio=increase:flags=lanczos,crop=${GIF_SIZE}:${GIF_SIZE},setsar=1`;
 }
 
 async function getMediaSource(message) {
-  for (const raw of [message._raw, extractQuotedMessage(message._raw)]) {
+  const sock = message?.sock;
+  const botJids = [sock?.user?.id, sock?.user?.lid];
+  const downloadCtx = {
+    logger: SILENT_LOGGER,
+    ...(typeof sock?.updateMediaMessage === "function"
+      ? { reuploadRequest: sock.updateMediaMessage }
+      : {}),
+  };
+  for (const raw of [message._raw, extractQuotedMessage(message._raw, botJids)]) {
     const info = mediaInfo(raw);
     if (!info) continue;
     const buffer = await downloadMediaMessage(
       raw,
       "buffer",
-      {},
-      {
-        logger: { trace() {}, debug() {}, info() {}, warn() {}, error() {} },
-      },
+      { options: { timeout: 30000 } },
+      downloadCtx,
     );
     if (buffer?.length) return { buffer, ...info };
   }
@@ -51,9 +61,15 @@ function extensionFor(mime, type) {
 }
 
 function findFfmpeg() {
-  for (const candidate of [process.env.FFMPEG_PATH, "ffmpeg"].filter(Boolean)) {
+  const configured = process.env.FFMPEG_PATH || "";
+  if (cachedFfmpegPath && cachedFfmpegEnv === configured) {
+    return cachedFfmpegPath;
+  }
+  for (const candidate of [configured, "ffmpeg"].filter(Boolean)) {
     try {
       execFileSync(candidate, ["-version"], { stdio: "ignore", timeout: 4000 });
+      cachedFfmpegEnv = configured;
+      cachedFfmpegPath = candidate;
       return candidate;
     } catch (_) {
       /* Tenta o próximo executável. */
@@ -83,7 +99,7 @@ function commonStickerSegment(streams, formatDuration) {
 
   const videoRange = streamRange(video);
   const audioRange = streamRange(audio);
-  const start = Math.max(videoRange.start, audioRange.start);
+  const start = Math.max(0, videoRange.start, audioRange.start);
   const end = Math.min(videoRange.end, audioRange.end, overallDuration || Infinity);
   const overlap = Math.min(MAX_SOUND_STICKER_SECONDS, end - start);
   const frameCount = Math.floor(overlap * SOUND_STICKER_FPS + 1e-7);
@@ -107,20 +123,20 @@ async function getCommonStickerSegment(inputPath, ffprobe = process.env.FFPROBE_
   }
 }
 
-async function convertToSticker(source, inputPath, outputPath, ffmpeg, segment) {
+async function runStickerEncode(source, inputPath, outputPath, ffmpeg, segment, { quality, fps }) {
   const args = ["-hide_banner", "-loglevel", "error", "-y"];
   if (segment) args.push("-ss", String(segment.start));
   args.push("-i", inputPath);
   if (source.type === "video") args.push("-t", String(segment?.duration || 5));
   args.push(
     "-vf",
-    stickerVideoFilter(segment),
+    stickerVideoFilter(segment, fps),
     "-vcodec",
     "libwebp",
     "-lossless",
     "0",
     "-q:v",
-    source.type === "video" ? "55" : "65",
+    String(quality),
     "-compression_level",
     "6",
     "-loop",
@@ -132,6 +148,25 @@ async function convertToSticker(source, inputPath, outputPath, ffmpeg, segment) 
     timeout: FFMPEG_TIMEOUT_MS,
     maxBuffer: 4 * 1024 * 1024,
   });
+}
+
+async function convertToSticker(source, inputPath, outputPath, ffmpeg, segment) {
+  if (source.type !== "video") {
+    await runStickerEncode(source, inputPath, outputPath, ffmpeg, segment, {
+      quality: 65,
+      fps: SOUND_STICKER_FPS,
+    });
+    return;
+  }
+  const presets = [
+    { quality: 55, fps: SOUND_STICKER_FPS },
+    { quality: 35, fps: 8 },
+    { quality: 20, fps: 6 },
+  ];
+  for (const preset of presets) {
+    await runStickerEncode(source, inputPath, outputPath, ffmpeg, segment, preset);
+    if (fs.statSync(outputPath).size <= MAX_ANIMATED_STICKER_BYTES) return;
+  }
 }
 
 async function convertVideoToGifVideo(inputPath, outputPath, ffmpeg) {
