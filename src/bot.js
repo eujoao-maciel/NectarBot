@@ -2,6 +2,7 @@ const fs = require("node:fs");
 const {
   default: makeWASocket,
   DisconnectReason,
+  fetchLatestBaileysVersion,
   useMultiFileAuthState,
 } = require("@whiskeysockets/baileys");
 const { SESSION_DIR, BOT_NAME, PREFIX, SELF_CHAT } = require("./config");
@@ -11,14 +12,30 @@ const { handleCommand } = require("./commands/handler");
 function createBot({
   socketFactory = makeWASocket,
   authState = useMultiFileAuthState,
+  fetchVersion = fetchLatestBaileysVersion,
 } = {}) {
   let reconnectAttempts = 0;
   let reconnectTimer = null;
   let stopping = false;
 
+  async function resolveWaVersion() {
+    try {
+      const { version } = await fetchVersion();
+      return version;
+    } catch (err) {
+      console.warn(
+        "Não foi possível obter a versão mais recente do WhatsApp Web:",
+        err.message,
+      );
+      return undefined;
+    }
+  }
+
   async function connect() {
     const { state, saveCreds } = await authState(SESSION_DIR);
+    const version = await resolveWaVersion();
     const sock = socketFactory({
+      ...(version ? { version } : {}),
       auth: state,
       printQRInTerminal: false,
       syncFullHistory: false,
@@ -42,11 +59,16 @@ function createBot({
       }
       if (connection === "close" && !stopping) {
         const statusCode = lastDisconnect?.error?.output?.statusCode;
+        const delay = Math.min(1000 * 2 ** reconnectAttempts, 30000);
         if (statusCode === DisconnectReason.loggedOut) {
           fs.rmSync(SESSION_DIR, { recursive: true, force: true });
           console.log("Sessão encerrada. Vou solicitar um novo QR.");
+        } else {
+          const reason = lastDisconnect?.error?.message || "desconhecido";
+          console.warn(
+            `Conexão fechada (${statusCode ?? "sem código"}: ${reason}). Reconectando em ${Math.round(delay / 1000)}s...`,
+          );
         }
-        const delay = Math.min(1000 * 2 ** reconnectAttempts, 30000);
         reconnectAttempts += 1;
         clearTimeout(reconnectTimer);
         reconnectTimer = setTimeout(

@@ -7,6 +7,7 @@ const {
   extractQuotedMessage,
 } = require("../messaging/messages");
 const { handleCommand } = require("../commands/handler");
+const { createBot } = require("../bot");
 const {
   stickerVideoFilter,
   gifVideoFilter,
@@ -186,4 +187,21 @@ test("roteamento ignora mensagens sem comando", options, async () => {
     { key: { remoteJid: "chat" }, message: { conversation: "olá" } },
   );
   assert.equal(calls, 0);
+});
+
+test("bot usa a versão mais recente do WhatsApp Web ao conectar", options, async () => {
+  const receivedConfigs = [];
+  const bot = createBot({
+    authState: async () => ({ state: { creds: {} }, saveCreds: () => {} }),
+    fetchVersion: async () => ({ version: [2, 3000, 999999999], isLatest: true }),
+    socketFactory: (config) => {
+      receivedConfigs.push(config);
+      return { ev: { on: () => {} } };
+    },
+  });
+
+  await bot.connect();
+  bot.stop();
+
+  assert.deepEqual(receivedConfigs[0].version, [2, 3000, 999999999]);
 });
