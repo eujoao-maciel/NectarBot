@@ -12,5 +12,4 @@ process.once("SIGTERM", shutdown);
 
 bot.connect().catch((err) => {
   console.error("Não foi possível iniciar o bot:", err.message);
-  process.exitCode = 1;
 });

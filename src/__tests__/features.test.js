@@ -375,3 +375,29 @@ test("bot não reconecta quando a sessão é substituída", options, async () =>
 
   assert.equal(connections, 1);
 });
+
+test("bot contém rejeição não aguardada do retry do Baileys após erro do servidor", options, () => {
+  const listenersBefore = new Set(process.listeners("unhandledRejection"));
+  const bot = createBot();
+  const handler = process
+    .listeners("unhandledRejection")
+    .find((listener) => !listenersBefore.has(listener));
+  const retryError = new Error("bad-request");
+  retryError.output = { statusCode: 500 };
+  retryError.stack =
+    "Error: bad-request\n    at sendRetryRequest (node_modules/@whiskeysockets/baileys/lib/Socket/messages-recv.js:100:27)";
+  const originalWarn = console.warn;
+  let warning = "";
+
+  try {
+    console.warn = (message) => {
+      warning = message;
+    };
+    handler(retryError, Promise.resolve());
+  } finally {
+    console.warn = originalWarn;
+    bot.stop();
+  }
+
+  assert.match(warning, /O WhatsApp recusou temporariamente/);
+});

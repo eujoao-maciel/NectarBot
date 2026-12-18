@@ -7,16 +7,20 @@ const {
   isJidNewsletter,
   isJidStatusBroadcast,
   makeCacheableSignalKeyStore,
+  generateMessageIDV2,
   useMultiFileAuthState,
 } = require("@whiskeysockets/baileys");
 const { SESSION_DIR, BOT_NAME, PREFIX, SELF_CHAT } = require("./config");
 const { renderQrInTerminal } = require("./messaging/qr");
-const { resolveChatJid } = require("./messaging/messages");
+const { getText, resolveChatJid } = require("./messaging/messages");
+const { parseCommand } = require("./commands/parser");
 const { handleCommand } = require("./commands/handler");
 
 const GROUP_CACHE_TTL_MS = 5 * 60 * 1000;
 const MAX_CACHED_GROUPS = 200;
 const MAX_CACHED_MESSAGES = 500;
+const PROCESSED_COMMAND_TTL_MS = 10 * 60 * 1000;
+const MAX_PROCESSED_COMMANDS = 2000;
 const SILENT_LOGGER = { trace() {}, debug() {}, info() {}, warn() {}, error() {} };
 const NON_RECONNECT_REASONS = new Set([
   DisconnectReason.connectionReplaced,
@@ -28,6 +32,17 @@ function isTransientServerError(err) {
   const code = err.output?.statusCode ?? err.data;
   if (code === 500 || code === 408 || code === 503) return true;
   return /internal[- ]server[- ]error|timed out/i.test(err.message || "");
+}
+
+function isBaileysRetryServerError(reason) {
+  const stack = reason?.stack || "";
+  const statusCode = reason?.output?.statusCode;
+  const isServerFailure = statusCode === 500 || statusCode === 503;
+  return (
+    isServerFailure &&
+    /sendRetryRequest/.test(stack) &&
+    /messages-recv\.(?:js|ts)/.test(stack)
+  );
 }
 
 function createTtlCache(ttlMs, maxEntries) {
@@ -75,6 +90,12 @@ function createMessageStore(maxEntries) {
   };
 }
 
+function commandMessageKey(key) {
+  if (!key?.id || !key?.remoteJid) return null;
+  const sender = key.participant || key.senderPn || (key.fromMe ? "fromMe" : "");
+  return `${key.remoteJid}:${sender}:${key.id}`;
+}
+
 function createSerializer() {
   let chain = Promise.resolve();
   return (fn) => {
@@ -115,7 +136,10 @@ function wrapSocketSends(sock, { groupCache, messageCache, retryDelayMs }) {
   if (typeof sock.sendMessage === "function") {
     const originalSend = sock.sendMessage.bind(sock);
     sock.sendMessage = async (jid, content, options) => {
-      const result = await runWithRetry(jid, () => originalSend(jid, content, options));
+      const sendOptions = options?.messageId
+        ? options
+        : { ...options, messageId: generateMessageIDV2(sock.user?.id) };
+      const result = await runWithRetry(jid, () => originalSend(jid, content, sendOptions));
       if (result?.key && result?.message) {
         messageCache.save(result.key, result.message);
       }
@@ -161,7 +185,27 @@ function createBot({
   let connectingPromise = null;
   const groupCache = createTtlCache(GROUP_CACHE_TTL_MS, MAX_CACHED_GROUPS);
   const messageCache = createMessageStore(MAX_CACHED_MESSAGES);
+  const processedCommands = createTtlCache(
+    PROCESSED_COMMAND_TTL_MS,
+    MAX_PROCESSED_COMMANDS,
+  );
   const serializeCommand = createSerializer();
+  const handleUnhandledRejection = (reason) => {
+    if (isBaileysRetryServerError(reason)) {
+      console.warn(
+        "O WhatsApp recusou temporariamente o pedido automático de reenvio de uma mensagem; o Baileys não aguardou essa operação. O bot continuará ativo.",
+        reason.stack || reason,
+      );
+      return;
+    }
+
+    // Preserve o comportamento padrão do Node para rejeições não relacionadas.
+    process.removeListener("unhandledRejection", handleUnhandledRejection);
+    setImmediate(() => {
+      throw reason;
+    });
+  };
+  process.on("unhandledRejection", handleUnhandledRejection);
 
   async function resolveWaVersion() {
     try {
@@ -295,6 +339,10 @@ function createBot({
         ) {
           continue;
         }
+        if (!parseCommand(getText(raw).trim())) continue;
+        const commandKey = commandMessageKey(raw.key);
+        if (commandKey && processedCommands.get(commandKey)) continue;
+        if (commandKey) processedCommands.set(commandKey, true);
         serializeCommand(() =>
           handleCommand(sock, raw).catch(async (err) => {
             const code = err?.output?.statusCode ?? err?.data;
@@ -325,15 +373,24 @@ function createBot({
   async function connect() {
     if (stopping) return null;
     if (!connectingPromise) {
-      connectingPromise = openConnection().finally(() => {
-        connectingPromise = null;
-      });
+      connectingPromise = openConnection()
+        .catch((err) => {
+          if (!stopping) {
+            console.error("Não foi possível abrir a conexão:", err.message);
+            scheduleReconnect();
+          }
+          throw err;
+        })
+        .finally(() => {
+          connectingPromise = null;
+        });
     }
     return connectingPromise;
   }
 
   function stop() {
     stopping = true;
+    process.removeListener("unhandledRejection", handleUnhandledRejection);
     clearTimeout(reconnectTimer);
     cleanupSocket(activeSock);
     activeSock = null;

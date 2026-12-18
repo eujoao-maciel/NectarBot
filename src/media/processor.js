@@ -16,6 +16,7 @@ const {
 const execFileAsync = promisify(execFile);
 const STICKER_SIZE = 512;
 const GIF_SIZE = 480;
+const MAX_STATIC_STICKER_BYTES = 100 * 1024;
 const MAX_ANIMATED_STICKER_BYTES = 950 * 1024;
 const SILENT_LOGGER = { trace() {}, debug() {}, info() {}, warn() {}, error() {} };
 let cachedFfmpegEnv = null;
@@ -152,11 +153,16 @@ async function runStickerEncode(source, inputPath, outputPath, ffmpeg, segment, 
 
 async function convertToSticker(source, inputPath, outputPath, ffmpeg, segment) {
   if (source.type !== "video") {
-    await runStickerEncode(source, inputPath, outputPath, ffmpeg, segment, {
-      quality: 65,
-      fps: SOUND_STICKER_FPS,
-    });
-    return;
+    for (const quality of [75, 60, 45, 30, 15]) {
+      await runStickerEncode(source, inputPath, outputPath, ffmpeg, segment, {
+        quality,
+        fps: SOUND_STICKER_FPS,
+      });
+      if (fs.statSync(outputPath).size <= MAX_STATIC_STICKER_BYTES) return;
+    }
+    throw new Error(
+      "A imagem ficou grande demais para uma figurinha do WhatsApp, mesmo após a compressão.",
+    );
   }
   const presets = [
     { quality: 55, fps: SOUND_STICKER_FPS },
@@ -167,6 +173,9 @@ async function convertToSticker(source, inputPath, outputPath, ffmpeg, segment) 
     await runStickerEncode(source, inputPath, outputPath, ffmpeg, segment, preset);
     if (fs.statSync(outputPath).size <= MAX_ANIMATED_STICKER_BYTES) return;
   }
+  throw new Error(
+    "O vídeo ficou grande demais para uma figurinha animada do WhatsApp. Tente um vídeo mais curto ou com menos detalhes.",
+  );
 }
 
 async function convertVideoToGifVideo(inputPath, outputPath, ffmpeg) {
